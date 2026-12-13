@@ -580,9 +580,15 @@ function updateFooter() {
 }
 
 function updateBadge() {
-  const n = data.annotations.length;
+  const mine = data.annotations.length;
+  const others = club.on && settings().showOthers ? club.anns.length : 0;
+  const n = mine + others;
   el.notesBadge.hidden = !n;
   el.notesBadge.textContent = n > 99 ? '99+' : String(n);
+  const btn = el.notesBadge.parentElement;
+  btn.title = others
+    ? `Highlights & notes (N): ${mine} yours · ${others} from others`
+    : 'Highlights & notes (N)';
 }
 
 /* ---------- highlights ---------- */
@@ -1657,6 +1663,7 @@ function repaintOthers() {
   unpaintOthers();
   paintOthersHere();
   renderInk();
+  updateBadge();
   if (!el.panel.hidden && currentTab === 'notes') renderNotes();
 }
 
