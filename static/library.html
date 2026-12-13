@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bibliothek</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&family=Inter:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="/static/library.css">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 20V9M7 14l5-5 5 5M5 4h14"/></symbol>
+</svg>
+
+<header class="lib-head">
+  <div class="wordmark"><svg viewBox="0 0 24 24"><path d="M2 4h6a4 4 0 0 1 4 4v13a3 3 0 0 0-3-3H2z"/><path d="M22 4h-6a4 4 0 0 0-4 4v13a3 3 0 0 1 3-3h7z"/></svg>Bibliothek</div>
+  <div class="head-right">
+    <span class="me" id="me"></span>
+    <button class="text-btn" id="logout">Log out</button>
+  </div>
+</header>
+
+<main class="lib">
+  <div class="toolbar">
+    <label class="search">
+      <svg><use href="#i-search"/></svg>
+      <input id="filter" type="search" placeholder="Search title or author" spellcheck="false">
+    </label>
+    <select id="sort" title="Sort">
+      <option value="added">Recently added</option>
+      <option value="reading">Recently read</option>
+      <option value="title">Title</option>
+      <option value="author">Author</option>
+    </select>
+    <button class="primary-btn" id="addBtn"><svg><use href="#i-plus"/></svg>Add books</button>
+    <input type="file" id="fileInput" accept=".epub,application/epub+zip" multiple hidden>
+  </div>
+
+  <p class="count" id="count"></p>
+  <ol class="shelf" id="shelf"></ol>
+  <div class="empty" id="empty" hidden>
+    <svg><use href="#i-upload"/></svg>
+    <h2>The shelf is empty</h2>
+    <p>Drop EPUB files anywhere on this page, or use <b>Add books</b>.</p>
+  </div>
+</main>
+
+<div class="dropzone" id="dropzone" hidden>
+  <div><svg><use href="#i-upload"/></svg><p>Drop EPUB files to add them to the library</p></div>
+</div>
+
+<aside class="uploads" id="uploads" hidden>
+  <div class="uploads-head"><span id="uploadsTitle">Uploading</span><button class="icon-btn" id="uploadsClose" title="Close"><svg><use href="#i-x"/></svg></button></div>
+  <ol id="uploadList"></ol>
+</aside>
+
+<div class="menu" id="menu" hidden>
+  <a id="menuDownload" href="#" download><svg><use href="#i-download"/></svg>Download EPUB</a>
+  <button id="menuDelete" class="danger"><svg><use href="#i-trash"/></svg>Remove from library</button>
+</div>
+
+<dialog id="confirm">
+  <form method="dialog">
+    <h3 id="confirmTitle"></h3>
+    <p id="confirmText"></p>
+    <div class="dialog-actions">
+      <button value="cancel" class="text-btn">Cancel</button>
+      <button value="ok" class="primary-btn danger-btn">Remove</button>
+    </div>
+  </form>
+</dialog>
+
+<div class="toast" id="toast" hidden></div>
+
+<script src="/static/library.js"></script>
+</body>
+</html>
