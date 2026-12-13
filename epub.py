@@ -4,9 +4,11 @@ reading order, table of contents and printed page labels.
 Copied from ~/projects/epubreader/reader.py, standard library only."""
 
 import html
+import io
 import posixpath
 import re
 import threading
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 from html.parser import HTMLParser
@@ -199,14 +201,14 @@ class Book:
 
         self.toc = []
         nav = next((i for i in manifest.values() if "nav" in i["props"]), None)
-        if nav and nav["href"] in self.names:
-            self.toc = self._toc_from_nav(nav["href"])
-        if not self.toc:
-            ncx_id = spine_el.get("toc")
-            ncx = manifest.get(ncx_id) or next(
-                (i for i in manifest.values() if i["type"] == "application/x-dtbncx+xml"), None)
-            if ncx and ncx["href"] in self.names:
-                self.toc = self._toc_from_ncx(ncx["href"])
+        self.nav_path = nav["href"] if nav and nav["href"] in self.names else None
+        ncx = manifest.get(spine_el.get("toc")) or next(
+            (i for i in manifest.values() if i["type"] == "application/x-dtbncx+xml"), None)
+        self.ncx_path = ncx["href"] if ncx and ncx["href"] in self.names else None
+        if self.nav_path:
+            self.toc = self._toc_from_nav(self.nav_path)
+        if not self.toc and self.ncx_path:
+            self.toc = self._toc_from_ncx(self.ncx_path)
 
     def _spine_entry(self, href):
         raw = self.text(href)
@@ -263,6 +265,7 @@ class Book:
             "cover": self.cover,
             "spine": self.spine,
             "toc": self.toc,
+            "opf": self.opf_path,
         }
 
 
@@ -290,3 +293,160 @@ def notes_markdown(book, state):
             lines += [""] + note.splitlines()
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
+
+
+MERGED_LISTS = ("annotations", "bookmarks", "drawings")
+TOMBSTONE_DAYS = 180
+
+
+def _stamp(item):
+    for key in ("updated", "created"):
+        value = item.get(key)
+        if isinstance(value, (int, float)):
+            return value
+    return 0
+
+
+def merge_states(old, new):
+    """Combine a saved state with one a device just sent, item by item.
+
+    Highlights, bookmarks and drawings are matched by id and the newer copy
+    wins. `deleted` maps ids to the time they were removed, so a device that
+    still has an old copy cannot bring a deleted item back; anything changed
+    after its deletion (an undo) stays. The reading position with the newer
+    timestamp wins, and so do the settings changed last."""
+    if not isinstance(old, dict):
+        return new
+    out = dict(new)
+    deleted = {}
+    for src in (old.get("deleted"), new.get("deleted")):
+        if isinstance(src, dict):
+            for key, when in src.items():
+                if isinstance(when, (int, float)) and when > deleted.get(key, 0):
+                    deleted[key] = when
+    for name in MERGED_LISTS:
+        items = {}
+        order = []
+        for src in (old.get(name), new.get(name)):
+            if not isinstance(src, list):
+                continue
+            for item in src:
+                if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                    continue
+                current = items.get(item["id"])
+                if current is None:
+                    order.append(item["id"])
+                    items[item["id"]] = item
+                elif _stamp(item) >= _stamp(current):
+                    items[item["id"]] = item
+        out[name] = [items[i] for i in order if not (i in deleted and deleted[i] >= _stamp(items[i]))]
+    cutoff = time.time() * 1000 - TOMBSTONE_DAYS * 86400 * 1000
+    out["deleted"] = {key: when for key, when in deleted.items() if when >= cutoff}
+    if (old.get("settingsAt") or 0) > (new.get("settingsAt") or 0) and isinstance(old.get("settings"), dict):
+        out["settings"] = old["settings"]
+        out["settingsAt"] = old["settingsAt"]
+    old_pos, new_pos = old.get("position"), new.get("position")
+    if isinstance(old_pos, dict) and (not isinstance(new_pos, dict) or (old_pos.get("at") or 0) > (new_pos.get("at") or 0)):
+        out["position"] = old_pos
+        if "progress" in old:
+            out["progress"] = old["progress"]
+    return out
+
+
+EXPORT_NOTES = "epubreader-notes.xhtml"
+EXPORT_CSS = "epubreader-highlights.css"
+EXPORT_LABEL = "Highlights &amp; notes"
+
+
+def _rel(target, from_file):
+    return posixpath.relpath(target, posixpath.dirname(from_file) or ".")
+
+
+def _patch_opf(text, notes_rel, css_rel):
+    m = re.search(r"</(\w+:)?manifest\s*>", text)
+    if not m:
+        raise ValueError("no manifest in the package file")
+    p = m.group(1) or ""
+    items = f'<{p}item id="epubreader-highlights-css" href="{css_rel}" media-type="text/css"/>\n'
+    if notes_rel:
+        items += f'<{p}item id="epubreader-notes" href="{notes_rel}" media-type="application/xhtml+xml"/>\n'
+    text = text[:m.start()] + items + text[m.start():]
+    if notes_rel:
+        m = re.search(r"</(\w+:)?spine\s*>", text)
+        if not m:
+            raise ValueError("no spine in the package file")
+        text = text[:m.start()] + f'<{p}itemref idref="epubreader-notes"/>\n' + text[m.start():]
+    return text
+
+
+def _patch_nav(text, href):
+    m = re.search(r"<nav\b[^>]*\btoc\b[^>]*>", text)
+    if not m:
+        return text
+    end = text.find("</nav>", m.end())
+    last = text.rfind("</ol>", m.end(), end)
+    if end < 0 or last < 0:
+        return text
+    return text[:last] + f'<li><a href="{href}">{EXPORT_LABEL}</a></li>\n' + text[last:]
+
+
+def _patch_ncx(text, href):
+    end = text.rfind("</navMap>")
+    if end < 0:
+        return text
+    orders = [int(n) for n in re.findall(r'playOrder="(\d+)"', text)]
+    point = (f'<navPoint id="epubreader-notes" playOrder="{max(orders, default=0) + 1}">'
+             f'<navLabel><text>{EXPORT_LABEL}</text></navLabel><content src="{href}"/></navPoint>\n')
+    return text[:end] + point + text[end:]
+
+
+def annotated_epub(book, payload):
+    """A copy of the book with the reader's highlights written into its chapters.
+
+    The browser does the text work (it knows where each highlight sits) and sends
+    the changed chapters, an appendix with all highlights and notes, and a small
+    stylesheet. This only swaps those into the original zip and registers the
+    two new files in the package and the table of contents."""
+    if not isinstance(payload, dict):
+        raise ValueError("bad request")
+    chapters = payload.get("chapters") or {}
+    notes = payload.get("notes")
+    css = payload.get("css") or ""
+    spine = {s["href"] for s in book.spine}
+    if not isinstance(chapters, dict) or not all(k in spine and isinstance(v, str) for k, v in chapters.items()):
+        raise ValueError("only chapters of this book can be replaced")
+    if notes is not None and not isinstance(notes, str) or not isinstance(css, str):
+        raise ValueError("bad request")
+    base = posixpath.dirname(book.opf_path)
+    notes_path = posixpath.join(base, EXPORT_NOTES)
+    css_path = posixpath.join(base, EXPORT_CSS)
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr(zipfile.ZipInfo("mimetype"), "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        for info in book.zip.infolist():
+            name = info.filename
+            if name == "mimetype" or info.is_dir() or name in (notes_path, css_path):
+                continue
+            if name in chapters:
+                data = chapters[name].encode("utf-8")
+            elif name == book.opf_path:
+                data = _patch_opf(book.text(name), _rel(notes_path, name) if notes else None,
+                                  _rel(css_path, name)).encode("utf-8")
+            elif notes and name == book.nav_path:
+                data = _patch_nav(book.text(name), _rel(notes_path, name)).encode("utf-8")
+            elif notes and name == book.ncx_path:
+                data = _patch_ncx(book.text(name), _rel(notes_path, name)).encode("utf-8")
+            else:
+                data = book.read(name)
+            entry = zipfile.ZipInfo(name, date_time=info.date_time)
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            z.writestr(entry, data)
+        z.writestr(css_path, css)
+        if notes:
+            z.writestr(notes_path, notes)
+    return out.getvalue()
+
+
+def export_filename(book):
+    stem = re.sub(r"[^\w .,'()-]+", "_", book.path.stem)[:120] or "book"
+    return f"{stem} (annotated).epub"

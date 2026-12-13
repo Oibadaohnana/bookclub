@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from epub import MIME, Book, BookError, notes_markdown
+from epub import MIME, Book, BookError, annotated_epub, merge_states, notes_markdown
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -58,6 +58,7 @@ LOGIN_ATTEMPTS = 10
 BOOK_ID = re.compile(r"^[0-9a-f]{16}$")
 CLIENT_ID = re.compile(r"^[A-Za-z0-9-]{8,64}$")
 PING_SECONDS = 15
+PER_BOOK_SETTINGS = {"live"}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS books (
@@ -77,6 +78,11 @@ CREATE TABLE IF NOT EXISTS sessions (
     user TEXT NOT NULL,
     name TEXT NOT NULL,
     expires INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS prefs (
+    user TEXT PRIMARY KEY,
+    settings TEXT NOT NULL,
+    updated INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS states (
     book_id TEXT NOT NULL,
@@ -333,6 +339,7 @@ class Handler(BaseHTTPRequestHandler):
     password_hash = None
     failures = {}
     failures_lock = threading.Lock()
+    state_lock = threading.Lock()
 
     def log_message(self, fmt, *args):
         pass
@@ -493,6 +500,9 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/api/books/([0-9a-f]{16})/live$", path)
         if m:
             return self.live_event(m.group(1), me)
+        m = re.match(r"^/api/books/([0-9a-f]{16})/export\.epub$", path)
+        if m:
+            return self.export_epub(m.group(1), me)
         return self.error(404, "Not found")
 
     def do_PUT(self):
@@ -594,6 +604,7 @@ class Handler(BaseHTTPRequestHandler):
             "notes": f"/api/books/{book_id}/notes.md",
             "files": f"/files/{book_id}/",
             "home": "/",
+            "export": f"/api/books/{book_id}/export.epub",
             "club": {
                 "others": f"/api/books/{book_id}/others",
                 "events": f"/api/books/{book_id}/events",
@@ -632,7 +643,18 @@ class Handler(BaseHTTPRequestHandler):
         return {"version": 1, "position": None, "annotations": [], "bookmarks": [], "drawings": [], "settings": {}}
 
     def get_state(self, book_id, me):
-        self.json(self.load_state(book_id, me))
+        state = self.load_state(book_id, me)
+        row = self.library.db.one("SELECT settings, updated FROM prefs WHERE user = ?", (me["user"],))
+        if row:
+            try:
+                prefs = json.loads(row["settings"])
+            except json.JSONDecodeError:
+                prefs = {}
+            if isinstance(prefs, dict):
+                book_settings = state.get("settings") if isinstance(state.get("settings"), dict) else {}
+                state["settings"] = {**book_settings, **prefs}
+                state["settingsAt"] = row["updated"]
+        self.json(state)
 
     def put_state(self, book_id, me):
         if not self.library.row(book_id):
@@ -640,6 +662,34 @@ class Handler(BaseHTTPRequestHandler):
         state = self.read_json(MAX_STATE)
         if not isinstance(state, dict) or not isinstance(state.get("annotations", []), list):
             return self.error(400, "Bad state")
+        with self.state_lock:
+            row = self.library.db.one("SELECT state FROM states WHERE book_id = ? AND user = ?", (book_id, me["user"]))
+            if row:
+                try:
+                    state = merge_states(json.loads(row["state"]), state)
+                except json.JSONDecodeError:
+                    pass
+            self.store_state(book_id, me, state)
+            settings = state.get("settings")
+            at = state.get("settingsAt") if isinstance(state.get("settingsAt"), (int, float)) else 0
+            if isinstance(settings, dict):
+                prefs = {k: v for k, v in settings.items() if k not in PER_BOOK_SETTINGS}
+                self.library.db.run(
+                    "INSERT INTO prefs (user, settings, updated) VALUES (?, ?, ?) "
+                    "ON CONFLICT (user) DO UPDATE SET settings = excluded.settings, updated = excluded.updated "
+                    "WHERE excluded.updated >= prefs.updated",
+                    (me["user"], json.dumps(prefs, ensure_ascii=False), int(at)),
+                )
+                prefs_row = self.library.db.one("SELECT settings, updated FROM prefs WHERE user = ?", (me["user"],))
+                if prefs_row and prefs_row["updated"] > at:
+                    state["settings"] = {**settings, **json.loads(prefs_row["settings"])}
+                    state["settingsAt"] = prefs_row["updated"]
+        self.json({"ok": True, "state": state})
+        client = self.headers.get("X-Client", "")
+        self.hub.send(book_id, "changed", {"user": me["user"], "name": me["name"],
+                                           "client": client if CLIENT_ID.match(client) else None})
+
+    def store_state(self, book_id, me, state):
         try:
             progress = min(1.0, max(0.0, float(state.get("progress") or 0)))
         except (TypeError, ValueError):
@@ -650,10 +700,6 @@ class Handler(BaseHTTPRequestHandler):
             "progress = excluded.progress, updated = excluded.updated",
             (book_id, me["user"], me["name"], json.dumps(state, ensure_ascii=False), progress, int(time.time())),
         )
-        self.json({"ok": True})
-        client = self.headers.get("X-Client", "")
-        self.hub.send(book_id, "changed", {"user": me["user"], "name": me["name"],
-                                           "client": client if CLIENT_ID.match(client) else None})
 
     def get_others(self, book_id, me):
         out = []
@@ -703,6 +749,21 @@ class Handler(BaseHTTPRequestHandler):
             pass
         finally:
             self.hub.leave(book_id, watcher)
+
+    def export_epub(self, book_id, me):
+        row = self.library.row(book_id)
+        book = self.library.open(book_id)
+        if not row or not book:
+            return self.error(404, "No such book")
+        payload = self.read_json(64 * 1024 * 1024)
+        try:
+            data = annotated_epub(book, payload)
+        except ValueError as e:
+            return self.error(400, f"Could not build the EPUB: {e}")
+        name = posixpath.splitext(row["filename"])[0][:120] + " (annotated).epub"
+        ascii_name = re.sub(r'[^\x20-\x7e]|["\\]', "_", name)
+        self.send(200, data, "application/epub+zip",
+                  {"Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name)}"})
 
     def live_event(self, book_id, me):
         if not self.library.row(book_id):

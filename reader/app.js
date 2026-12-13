@@ -37,7 +37,7 @@ const el = Object.fromEntries([
   'noteDialog', 'noteForm', 'noteQuote', 'noteMeta', 'noteText', 'noteSwatches', 'noteDelete', 'noteCancel',
   'helpDialog', 'toast', 'toastText', 'toastAction',
   'ink', 'drawbar', 'drawBtn', 'inkUndo', 'inkClear', 'inkDone',
-  'clubBtn', 'clubBadge', 'clubPop', 'showOthers', 'liveMode', 'people', 'livePill', 'mineFilter',
+  'exportEpub', 'clubBtn', 'clubBadge', 'clubPop', 'showOthers', 'liveMode', 'people', 'livePill', 'mineFilter',
 ].map(id => [id, document.getElementById(id)]));
 
 const book = { info: null, spine: [], titles: [], before: [], total: 1 };
@@ -72,6 +72,7 @@ const CFG = Object.assign({
   notes: '/api/notes.md',
   files: '/book/',
   home: null,
+  export: '/api/export.epub',
   club: null,
 }, window.READER_CONFIG || {});
 
@@ -365,6 +366,8 @@ function firstOffsetOfPage(p) {
 
 function settings() { return data.settings; }
 
+function touchSettings() { data.settingsAt = Date.now(); }
+
 function computeLayout() {
   const s = settings();
   const stageW = el.stage.clientWidth;
@@ -392,6 +395,7 @@ function layoutNow() {
   st.width = `${W}px`;
   st.height = `${H}px`;
   st.columnCount = cols;
+  st.columnWidth = `${(W - (cols - 1) * gap) / cols}px`;
   st.columnGap = `${gap}px`;
   st.setProperty('--page-h', `${H}px`);
   R.pages = computePages();
@@ -717,10 +721,12 @@ function deleteAnnotation(a) {
   const idx = data.annotations.indexOf(a);
   if (idx < 0) return;
   data.annotations.splice(idx, 1);
+  tombstone(a.id);
   if (a.href === currentHref()) unpaint(a.id);
   hideSelbar();
   changed();
   toast(a.note ? 'Highlight and note removed' : 'Highlight removed', 'Undo', () => {
+    revive(a);
     data.annotations.splice(Math.min(idx, data.annotations.length), 0, a);
     if (a.href === currentHref() && anchorAnnotation(a)) paint(a);
     changed();
@@ -874,6 +880,7 @@ function closeNoteEditor(saveIt) {
   } else if (isNew && !a.note) {
     const idx = data.annotations.indexOf(a);
     if (idx >= 0) data.annotations.splice(idx, 1);
+    tombstone(a.id);
     if (a.href === currentHref()) unpaint(a.id);
     changed();
   }
@@ -889,6 +896,7 @@ function toggleBookmark() {
   const here = bookmarksHere();
   if (here.length) {
     data.bookmarks = data.bookmarks.filter(b => !here.includes(b));
+    here.forEach(b => tombstone(b.id));
     toast('Bookmark removed');
   } else {
     data.bookmarks.push({
@@ -899,6 +907,7 @@ function toggleBookmark() {
       page: printedPage(R.pageStart),
       snippet: squash(R.text.slice(R.pageStart, R.pageStart + 200)).slice(0, 160),
       created: Date.now(),
+      updated: Date.now(),
     });
     toast('Page bookmarked');
   }
@@ -1101,6 +1110,7 @@ function renderBookmarks() {
     actions.className = 'ann-actions';
     actions.append(iconButton('i-trash', 'Remove bookmark', () => {
       data.bookmarks = data.bookmarks.filter(x => x !== b);
+      tombstone(b.id);
       renderBookmarks();
       updateBookmarkState();
       scheduleSave(300);
@@ -1159,6 +1169,7 @@ function setDrawMode(on) {
 
 function setInk(patch) {
   Object.assign(inkSettings(), patch);
+  touchSettings();
   updateDrawbar();
   scheduleSave(800);
 }
@@ -1387,6 +1398,7 @@ function makeDrawing(live) {
     w: r3(live.w),
     chapter: book.titles[R.index] || '',
     created: Date.now(),
+    updated: Date.now(),
   };
   const a = anchorAt(cx, cy);
   if (a) {
@@ -1507,6 +1519,7 @@ function eraseAt(p) {
     if (distToPolyline(p, item.pts) > 7 + item.d.w * fs / 2) continue;
     const i = data.drawings.indexOf(item.d);
     if (i >= 0) data.drawings.splice(i, 1);
+    tombstone(item.d.id);
     item.path.remove();
     ink.rendered.splice(ink.rendered.indexOf(item), 1);
     ink.erasing?.removed.push(item.d);
@@ -1524,8 +1537,12 @@ function inkUndo() {
   for (const d of entry.add || []) {
     const i = data.drawings.indexOf(d);
     if (i >= 0) data.drawings.splice(i, 1);
+    tombstone(d.id);
   }
-  if (entry.erase) data.drawings.push(...entry.erase);
+  for (const d of entry.erase || []) {
+    revive(d);
+    if (!data.drawings.includes(d)) data.drawings.push(d);
+  }
   renderInk();
   scheduleSave(300);
 }
@@ -1536,6 +1553,7 @@ function clearPageInk() {
   const items = ink.rendered.filter(it => it.pts.some(([x]) => x >= lo && x <= hi)).map(it => it.d);
   if (!items.length) return toast('Nothing drawn on this page');
   data.drawings = data.drawings.filter(d => !items.includes(d));
+  items.forEach(d => tombstone(d.id));
   pushUndo({ erase: items });
   renderInk();
   scheduleSave(300);
@@ -1572,11 +1590,15 @@ function connectEvents() {
   es.addEventListener('page', e => onRemotePage(JSON.parse(e.data)));
   es.addEventListener('changed', e => {
     const d = JSON.parse(e.data);
-    if (d.client !== club.client && settings().showOthers) {
+    if (d.client === club.client) return;
+    const me = club.people.find(p => p.client === club.client)?.user;
+    if (!me || d.user === me) pullOwnState();
+    if (d.user !== me && settings().showOthers) {
       clearTimeout(club.timer);
       club.timer = setTimeout(loadOthers, 200);
     }
   });
+  es.addEventListener('open', () => pullOwnState());
 }
 
 async function loadOthers() {
@@ -1713,6 +1735,7 @@ function renderPeople() {
 
 function setShowOthers(on) {
   settings().showOthers = on;
+  touchSettings();
   el.showOthers.checked = on;
   scheduleSave(500);
   loadOthers();
@@ -1720,6 +1743,7 @@ function setShowOthers(on) {
 
 function setLive(on) {
   settings().live = on;
+  touchSettings();
   el.liveMode.checked = on;
   club.leader = null;
   scheduleSave(500);
@@ -1729,6 +1753,246 @@ function setLive(on) {
     toast('Live is on: pages turn together with everyone else on Live');
     if (!settings().showOthers) setShowOthers(true);
     setTimeout(broadcastPage, 600);
+  }
+}
+
+/* ---------- EPUB export ---------- */
+
+const XHTML_NS = 'http://www.w3.org/1999/xhtml';
+const STRIP_TAGS = new Set(STRIP.split(',').map(s => s.trim()));
+const INLINE_TAGS = new Set('a abbr b bdi bdo cite code dfn em i kbd mark q s samp small span strong sub sup time u var ruby rb rt'.split(' '));
+const EXPORT_CSS = `.epubreader-hl { background-color: rgba(255, 208, 0, 0.42); }
+.epubreader-hl.hl-green { background-color: rgba(90, 200, 110, 0.38); }
+.epubreader-hl.hl-blue { background-color: rgba(80, 150, 240, 0.32); }
+.epubreader-hl.hl-pink { background-color: rgba(240, 90, 160, 0.32); }
+.epubreader-ref { font-size: 0.7em; line-height: 0; vertical-align: super; }
+.epubreader-ref a { text-decoration: none; }
+.epubreader-notes h1 { margin: 0 0 0.4em; }
+.epubreader-notes h2 { margin: 1.6em 0 0.6em; font-size: 1.1em; }
+.epubreader-meta { color: #777777; font-size: 0.85em; margin: 0 0 1.5em; }
+.epubreader-entry { margin: 0 0 1.3em; padding: 0 0 0 0.8em; border-left: 3px solid #f2c400; }
+.epubreader-entry.hl-green { border-left-color: #4fb866; }
+.epubreader-entry.hl-blue { border-left-color: #4a8fe6; }
+.epubreader-entry.hl-pink { border-left-color: #e45c9f; }
+.epubreader-quote { font-style: italic; margin: 0 0 0.3em; }
+.epubreader-note { margin: 0 0 0.3em; }
+.epubreader-where { font-size: 0.8em; margin: 0; }
+`;
+
+function relPath(fromFile, toFile) {
+  const a = fromFile.split('/').slice(0, -1);
+  const b = toFile.split('/');
+  let i = 0;
+  while (i < a.length && i < b.length - 1 && a[i] === b[i]) i++;
+  return [...Array(a.length - i).fill('..'), ...b.slice(i).map(encodeURIComponent)].join('/');
+}
+
+function xmlTextIndex(body) {
+  const nodes = [];
+  const starts = [];
+  const parts = [];
+  let pos = 0;
+  const w = body.ownerDocument.createTreeWalker(body, NodeFilter.SHOW_TEXT | 8, {
+    acceptNode(n) {
+      for (let p = n.parentNode; p && p !== body; p = p.parentNode) {
+        if (STRIP_TAGS.has(p.localName)) return NodeFilter.FILTER_REJECT;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  for (let n; (n = w.nextNode());) {
+    nodes.push(n);
+    starts.push(pos);
+    parts.push(n.data);
+    pos += n.data.length;
+  }
+  return { nodes, starts, text: parts.join('') };
+}
+
+function xmlWrap(idx, start, end, make) {
+  const targets = [];
+  for (let k = 0; k < idx.nodes.length; k++) {
+    const n = idx.nodes[k];
+    const s = idx.starts[k];
+    const e = s + n.data.length;
+    if (e <= start) continue;
+    if (s >= end) break;
+    if (!n.data.trim() && !INLINE_TAGS.has(n.parentNode?.localName)) continue;
+    if (n.parentNode?.namespaceURI !== XHTML_NS) continue;
+    targets.push([n, Math.max(0, start - s), Math.min(n.data.length, end - s)]);
+  }
+  const spans = [];
+  for (const [n, a, b] of targets) {
+    if (b <= a) continue;
+    let t = n;
+    if (a > 0) t = t.splitText(a);
+    if (b - a < t.data.length) t.splitText(b - a);
+    const span = make();
+    t.parentNode.insertBefore(span, t);
+    span.append(t);
+    spans.push(span);
+  }
+  return spans;
+}
+
+function locateIn(text, a) {
+  if (text.slice(a.start, a.end) === a.text) return [a.start, a.end];
+  let best = -1;
+  for (let i = text.indexOf(a.text); i !== -1; i = text.indexOf(a.text, i + 1)) {
+    if (best < 0 || Math.abs(i - a.start) < Math.abs(best - a.start)) best = i;
+  }
+  return best < 0 ? null : [best, best + a.text.length];
+}
+
+function serializeXhtml(doc) {
+  const out = new XMLSerializer().serializeToString(doc);
+  return out.startsWith('<?xml') ? out : `<?xml version="1.0" encoding="utf-8"?>\n${out}`;
+}
+
+async function buildExport() {
+  const anns = sortedAnnotations().filter(a => a.text);
+  if (!anns.length) throw new Error('there are no highlights to put in it yet');
+  const opfDir = (book.info.opf || '').split('/').slice(0, -1).join('/');
+  const inBase = name => (opfDir ? `${opfDir}/${name}` : name);
+  const notesPath = inBase('epubreader-notes.xhtml');
+  const cssPath = inBase('epubreader-highlights.css');
+
+  const numbers = new Map();
+  for (const a of anns) if (a.note) numbers.set(a.id, numbers.size + 1);
+  const placed = new Set();
+  const chapters = {};
+  const byHref = new Map();
+  for (const a of anns) {
+    if (!byHref.has(a.href)) byHref.set(a.href, []);
+    byHref.get(a.href).push(a);
+  }
+
+  for (const [href, list] of byHref) {
+    if (spineIndexOf(href) < 0) continue;
+    const raw = await (await fetch(bookUrl(href))).text();
+    const doc = new DOMParser().parseFromString(raw, 'application/xhtml+xml');
+    if (doc.getElementsByTagName('parsererror').length) continue;
+    const body = doc.getElementsByTagNameNS(XHTML_NS, 'body')[0];
+    if (!body) continue;
+    const refs = [];
+    for (const a of list) {
+      const idx = xmlTextIndex(body);
+      const at = locateIn(idx.text, a);
+      if (!at) continue;
+      const spans = xmlWrap(idx, at[0], at[1], () => {
+        const s = doc.createElementNS(XHTML_NS, 'span');
+        s.setAttribute('class', `epubreader-hl hl-${a.color}`);
+        return s;
+      });
+      if (!spans.length) continue;
+      spans[0].setAttribute('id', `hl-${a.id}`);
+      placed.add(a.id);
+      if (a.note) refs.push([a, spans[spans.length - 1]]);
+    }
+    for (const [a, span] of refs.reverse()) {
+      let last = span;
+      while (last.parentNode?.localName === 'span' && /\bepubreader-hl\b/.test(last.parentNode.getAttribute('class') || '')
+        && last.parentNode.lastChild === last) last = last.parentNode;
+      const sup = doc.createElementNS(XHTML_NS, 'sup');
+      sup.setAttribute('class', 'epubreader-ref');
+      const link = doc.createElementNS(XHTML_NS, 'a');
+      link.setAttributeNS(EPUB_NS, 'epub:type', 'noteref');
+      link.setAttribute('href', `${relPath(href, notesPath)}#note-${a.id}`);
+      link.setAttribute('id', `ref-${a.id}`);
+      link.textContent = `[${numbers.get(a.id)}]`;
+      sup.append(link);
+      last.parentNode.insertBefore(sup, last.nextSibling);
+    }
+    let head = doc.getElementsByTagNameNS(XHTML_NS, 'head')[0];
+    if (!head) {
+      head = doc.createElementNS(XHTML_NS, 'head');
+      doc.documentElement.insertBefore(head, doc.documentElement.firstChild);
+    }
+    const css = doc.createElementNS(XHTML_NS, 'link');
+    css.setAttribute('rel', 'stylesheet');
+    css.setAttribute('type', 'text/css');
+    css.setAttribute('href', relPath(href, cssPath));
+    head.append(css);
+    chapters[href] = serializeXhtml(doc);
+  }
+
+  const notes = new DOMParser().parseFromString(
+    '<?xml version="1.0" encoding="utf-8"?><!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml" '
+    + 'xmlns:epub="http://www.idpf.org/2007/ops"><head><meta charset="utf-8"/><title></title></head><body></body></html>',
+    'application/xhtml+xml');
+  const x = (tag, attrs = {}, ...children) => {
+    const e = notes.createElementNS(XHTML_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === 'epub:type') e.setAttributeNS(EPUB_NS, k, v);
+      else e.setAttribute(k, v);
+    }
+    e.append(...children);
+    return e;
+  };
+  if (book.info.language) notes.documentElement.setAttribute('xml:lang', book.info.language);
+  notes.querySelector('title').textContent = 'Highlights & notes';
+  notes.querySelector('head').append(x('link', { rel: 'stylesheet', type: 'text/css', href: 'epubreader-highlights.css' }));
+  const section = x('section', { 'epub:type': 'appendix', class: 'epubreader-notes', id: 'epubreader-notes' });
+  const noteCount = anns.filter(a => a.note).length;
+  const date = new Date().toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' });
+  let meta = `${anns.length} highlight${anns.length === 1 ? '' : 's'}, ${noteCount} note${noteCount === 1 ? '' : 's'} · exported ${date}`;
+  if (data.drawings.length) meta += ' · drawings are not included';
+  section.append(x('h1', {}, 'Highlights & notes'), x('p', { class: 'epubreader-meta' }, meta));
+  let chapter = null;
+  for (const a of anns) {
+    if (a.chapter !== chapter) {
+      chapter = a.chapter;
+      section.append(x('h2', {}, chapter || 'Untitled'));
+    }
+    const entry = x('div', { class: `epubreader-entry hl-${a.color}`, id: a.note ? `note-${a.id}` : `entry-${a.id}` });
+    entry.append(x('p', { class: 'epubreader-quote' }, `“${squash(a.text)}”`));
+    if (a.note) {
+      for (const line of a.note.split(/\n+/)) entry.append(x('p', { class: 'epubreader-note' }, line));
+    }
+    const back = relPath(notesPath, a.href) + (placed.has(a.id) ? `#${a.note ? 'ref' : 'hl'}-${a.id}` : '');
+    const label = [a.note ? `[${numbers.get(a.id)}]` : '', a.page ? `p. ${a.page}` : '', 'back to the text'].filter(Boolean).join(' · ');
+    entry.append(x('p', { class: 'epubreader-where' }, x('a', { href: back }, label)));
+    section.append(entry);
+  }
+  notes.querySelector('body').append(section);
+  return { chapters, notes: serializeXhtml(notes), css: EXPORT_CSS };
+}
+
+async function exportEpub() {
+  const btn = el.exportEpub;
+  btn.disabled = true;
+  toast('Building the EPUB…');
+  try {
+    await flush();
+    const payload = await buildExport();
+    const r = await fetch(CFG.export, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!r.ok) {
+      const t = await r.text();
+      let msg = t;
+      try { msg = JSON.parse(t).error || t; } catch { /* plain text */ }
+      throw new Error(msg || String(r.status));
+    }
+    const blob = await r.blob();
+    const cd = r.headers.get('Content-Disposition') || '';
+    const m = cd.match(/filename\*=UTF-8''([^;]+)/) || cd.match(/filename="([^"]+)"/);
+    const name = m ? decodeURIComponent(m[1]) : `${book.info.title} (annotated).epub`;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    toast('EPUB with your highlights downloaded');
+  } catch (e) {
+    toast(`Couldn’t build the EPUB: ${e.message}`);
+  } finally {
+    btn.disabled = false;
   }
 }
 
@@ -1807,6 +2071,7 @@ function changeSize(dir) {
   const s = settings();
   const i = SIZES.findIndex(v => v >= s.size);
   s.size = SIZES[clamp((i < 0 ? SIZES.length - 1 : i) + dir, 0, SIZES.length - 1)];
+  touchSettings();
   applySettings();
   scheduleSave(800);
 }
@@ -1846,6 +2111,8 @@ function flush() {
       if (!r.ok) throw new Error(String(r.status));
       if (saveFailed) toast('Saved');
       saveFailed = false;
+      const body = await r.json().catch(() => null);
+      if (body?.state) reconcile(body.state);
     } catch {
       dirty = true;
       if (!saveFailed) toast('Couldn’t save. Is reader.py still running?');
@@ -1860,7 +2127,108 @@ function flush() {
 addEventListener('pagehide', () => {
   if (dirty) navigator.sendBeacon(CFG.state, new Blob([JSON.stringify(data)], { type: 'application/json' }));
 });
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && dirty) flush(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && dirty) flush();
+  if (document.visibilityState === 'visible' && R.index >= 0) pullOwnState();
+});
+
+/* ---------- keeping devices in step ---------- */
+
+const SYNCED = ['annotations', 'bookmarks', 'drawings'];
+const stampOf = it => (typeof it.updated === 'number' ? it.updated : typeof it.created === 'number' ? it.created : 0);
+
+function tombstone(id) {
+  if (!data.deleted || typeof data.deleted !== 'object') data.deleted = {};
+  data.deleted[id] = Date.now();
+}
+
+function revive(item) {
+  item.updated = Date.now();
+  if (data.deleted) delete data.deleted[item.id];
+}
+
+function reconcile(remote) {
+  if (!remote || typeof remote !== 'object') return;
+  const deleted = { ...(data.deleted || {}) };
+  for (const [id, when] of Object.entries(remote.deleted || {})) {
+    if (typeof when === 'number' && when > (deleted[id] || 0)) deleted[id] = when;
+  }
+  data.deleted = deleted;
+  let changedHere = false;
+  let unsent = false;
+  for (const key of SYNCED) {
+    const local = data[key];
+    const byId = new Map(local.map(it => [it.id, it]));
+    const seen = new Set();
+    for (const r of Array.isArray(remote[key]) ? remote[key] : []) {
+      if (!r || typeof r.id !== 'string') continue;
+      seen.add(r.id);
+      const l = byId.get(r.id);
+      if (!l) {
+        if (!(deleted[r.id] >= stampOf(r))) {
+          local.push(r);
+          byId.set(r.id, r);
+          changedHere = true;
+        }
+      } else if (stampOf(r) > stampOf(l)) {
+        Object.assign(l, r);
+        changedHere = true;
+      }
+    }
+    for (let i = local.length - 1; i >= 0; i--) {
+      if (deleted[local[i].id] >= stampOf(local[i])) {
+        local.splice(i, 1);
+        changedHere = true;
+      }
+    }
+    if (local.some(it => !seen.has(it.id))) unsent = true;
+  }
+  if ((remote.settingsAt || 0) > (data.settingsAt || 0) && remote.settings && typeof remote.settings === 'object') {
+    const was = { live: !!settings().live, others: !!settings().showOthers };
+    data.settings = { ...DEFAULTS, ...remote.settings };
+    data.settingsAt = remote.settingsAt;
+    applySettings();
+    updateDrawbar();
+    if (club.on) {
+      el.showOthers.checked = !!settings().showOthers;
+      el.liveMode.checked = !!settings().live;
+      if (was.live !== !!settings().live) connectEvents();
+      if (was.others !== !!settings().showOthers) loadOthers();
+      renderPeople();
+    }
+  }
+  if (changedHere) repaintOwn();
+  if (unsent) scheduleSave(300);
+}
+
+function repaintOwn() {
+  if (R.index < 0) return;
+  if (R.busy) { setTimeout(repaintOwn, 200); return; }
+  hideSelbar();
+  const marks = $$('mark.hl[data-id]', el.content);
+  if (marks.length) {
+    const parents = new Set();
+    for (const m of marks) {
+      parents.add(m.parentNode);
+      m.replaceWith(...m.childNodes);
+    }
+    parents.forEach(p => p.isConnected && p.normalize());
+    buildIndex();
+  }
+  for (const a of data.annotations) if (a.href === currentHref() && anchorAnnotation(a)) paint(a);
+  renderInk();
+  updateBookmarkState();
+  updateBadge();
+  if (!el.panel.hidden && currentTab === 'notes') renderNotes();
+  if (!el.panel.hidden && currentTab === 'bookmarks') renderBookmarks();
+}
+
+let pulling = null;
+function pullOwnState() {
+  if (pulling || !data) return pulling;
+  pulling = getJSON(CFG.state).then(reconcile, () => {}).finally(() => { pulling = null; });
+  return pulling;
+}
 
 /* ---------- toast ---------- */
 
@@ -1890,6 +2258,7 @@ function bindEvents() {
   el.settingsBtn.addEventListener('click', e => { e.stopPropagation(); toggleSettings(); });
   el.helpBtn.addEventListener('click', () => el.helpDialog.showModal());
   el.drawBtn.addEventListener('click', () => setDrawMode(!ink.on));
+  el.exportEpub.addEventListener('click', exportEpub);
   el.clubBtn.addEventListener('click', e => {
     e.stopPropagation();
     el.clubPop.hidden = !el.clubPop.hidden;
@@ -1942,6 +2311,7 @@ function bindEvents() {
     const seg = b.closest('[data-setting]');
     if (!seg) return;
     settings()[seg.dataset.setting] = b.dataset.value;
+    touchSettings();
     applySettings();
     scheduleSave(800);
   });
@@ -2048,6 +2418,22 @@ function bindEvents() {
       wheelAcc = 0;
     }
   }, { passive: false });
+
+  let swipe = null;
+  el.stage.addEventListener('pointerdown', e => {
+    swipe = e.pointerType === 'touch' && !ink.on ? { x: e.clientX, y: e.clientY, t: performance.now() } : null;
+  });
+  el.stage.addEventListener('pointercancel', () => { swipe = null; });
+  el.stage.addEventListener('pointerup', e => {
+    if (!swipe || e.pointerType !== 'touch') return;
+    const dx = e.clientX - swipe.x;
+    const dy = e.clientY - swipe.y;
+    const quick = performance.now() - swipe.t < 800;
+    swipe = null;
+    if (quick && Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.4 && getSelection().isCollapsed) {
+      if (dx < 0) next(); else prev();
+    }
+  });
 
   new ResizeObserver(() => { hideSelbar(); scheduleRelayout(); }).observe(el.stage);
   document.fonts?.addEventListener?.('loadingdone', scheduleRelayout);
@@ -2166,6 +2552,7 @@ async function init() {
   data.annotations = Array.isArray(data.annotations) ? data.annotations : [];
   data.bookmarks = Array.isArray(data.bookmarks) ? data.bookmarks : [];
   data.drawings = Array.isArray(data.drawings) ? data.drawings : [];
+  data.deleted = data.deleted && typeof data.deleted === 'object' ? data.deleted : {};
   data.settings = { ...DEFAULTS, ...(data.settings || {}) };
   data.version = 1;
 
