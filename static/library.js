@@ -1,7 +1,7 @@
 'use strict';
 
 const $ = sel => document.querySelector(sel);
-const el = Object.fromEntries(['me', 'logout', 'filter', 'sort', 'addBtn', 'fileInput', 'count', 'shelf', 'empty',
+const el = Object.fromEntries(['me', 'logout', 'filter', 'show', 'sort', 'menuFinish', 'addBtn', 'fileInput', 'count', 'shelf', 'empty',
   'dropzone', 'uploads', 'uploadsTitle', 'uploadsClose', 'uploadList', 'menu', 'menuDownload', 'menuDelete',
   'confirm', 'confirmTitle', 'confirmText', 'toast'].map(id => [id, document.getElementById(id)]));
 
@@ -12,6 +12,8 @@ let menuBook = null;
 const hue = s => [...s].reduce((h, c) => (h * 31 + c.codePointAt(0)) % 360, 7);
 const initials = name => name.split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0].toUpperCase()).join('') || '?';
 const pct = p => `${Math.floor((p || 0) * 100)}%`;
+const day = s => new Date(s * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+const status = b => (b.finishedAt ? 'finished' : b.progress > 0 ? 'reading' : 'unread');
 
 function ago(seconds) {
   const d = Date.now() / 1000 - seconds;
@@ -61,7 +63,9 @@ function avatar(name, progress) {
 
 function render() {
   const q = el.filter.value.trim().toLowerCase();
-  const list = books.filter(b => !q || `${b.title} ${b.creators.join(' ')}`.toLowerCase().includes(q));
+  const show = el.show.value;
+  const list = books.filter(b => (!q || `${b.title} ${b.creators.join(' ')}`.toLowerCase().includes(q))
+    && (show === 'all' || status(b) === show));
   const sort = el.sort.value;
   const lastRead = b => Math.max(0, ...b.readers.filter(r => r.me).map(r => r.updated));
   list.sort((a, b) => {
@@ -72,9 +76,10 @@ function render() {
   });
   el.empty.hidden = books.length > 0;
   el.count.hidden = !books.length;
-  el.count.textContent = q
+  const done = books.filter(b => b.finishedAt).length;
+  el.count.textContent = q || show !== 'all'
     ? `${list.length} of ${books.length} books`
-    : `${books.length} book${books.length === 1 ? '' : 's'} on the shelf`;
+    : `${books.length} book${books.length === 1 ? '' : 's'} on the shelf${done ? ` · you finished ${done}` : ''}`;
   el.shelf.replaceChildren(...list.map(card));
 }
 
@@ -105,7 +110,7 @@ function card(b) {
     img.addEventListener('error', () => img.remove());
     cover.append(img);
   }
-  if (b.progress >= 0.995) {
+  if (b.finishedAt) {
     const done = document.createElement('span');
     done.className = 'done-badge';
     done.textContent = 'Finished';
@@ -123,15 +128,15 @@ function card(b) {
   author.textContent = b.creators.join(', ') || 'Unknown author';
   meta.append(title, author);
 
-  if (b.progress != null) {
+  if (b.progress != null || b.finishedAt) {
     const bar = document.createElement('div');
-    bar.className = 'bar';
+    bar.className = b.finishedAt ? 'bar done' : 'bar';
     const fill = document.createElement('i');
     fill.style.width = pct(b.progress);
     bar.append(fill);
     const mine = document.createElement('div');
-    mine.className = 'mine';
-    mine.textContent = `You: ${pct(b.progress)}`;
+    mine.className = b.finishedAt ? 'mine done' : 'mine';
+    mine.textContent = b.finishedAt ? `Finished ${day(b.finishedAt)}` : `You: ${pct(b.progress)}`;
     meta.append(bar, mine);
   }
   const others = b.readers.filter(r => !r.me);
@@ -140,7 +145,12 @@ function card(b) {
     readers.className = 'readers';
     readers.append(...others.slice(0, 8).map(r => {
       const a = avatar(r.name, r.progress);
-      a.title = `${r.name} · ${pct(r.progress)} · ${ago(r.updated)}`;
+      if (r.finished) {
+        a.classList.add('done');
+        a.title = `${r.name} · finished ${day(r.finished)}`;
+      } else {
+        a.title = `${r.name} · ${pct(r.progress)} · ${ago(r.updated)}`;
+      }
       return a;
     }));
     if (others.length > 8) {
@@ -167,6 +177,8 @@ function card(b) {
 function openMenu(b, anchor) {
   menuBook = b;
   el.menuDownload.href = `/api/books/${b.id}/download`;
+  el.menuFinish.querySelector('span').textContent = b.finishedAt ? 'Mark as not finished' : 'Mark as finished';
+  el.menuFinish.querySelector('use').setAttribute('href', b.finishedAt ? '#i-undo' : '#i-check');
   el.menu.hidden = false;
   const r = anchor.getBoundingClientRect();
   const w = el.menu.offsetWidth;
@@ -176,6 +188,24 @@ function openMenu(b, anchor) {
 }
 
 function closeMenu() { el.menu.hidden = true; }
+
+async function toggleFinished(b) {
+  try {
+    const res = await api(`/api/books/${b.id}/finished`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ finished: !b.finishedAt }),
+    });
+    b.finishedAt = res.finishedAt;
+    const me_ = b.readers.find(r => r.me);
+    if (me_) me_.finished = res.finishedAt;
+    else if (res.finishedAt) b.readers.unshift({ name: me, progress: null, updated: res.finishedAt, me: true, finished: res.finishedAt });
+    render();
+    toast(res.finishedAt ? `“${b.title}” marked as finished` : `“${b.title}” is no longer marked as finished`);
+  } catch (e) {
+    toast(e.message);
+  }
+}
 
 async function removeBook(b) {
   el.confirmTitle.textContent = `Remove “${b.title}”?`;
@@ -318,6 +348,15 @@ addEventListener('drop', e => {
   addFiles(e.dataTransfer.files);
 });
 
+el.menuFinish.addEventListener('click', () => {
+  closeMenu();
+  if (menuBook) toggleFinished(menuBook);
+});
+el.show.addEventListener('change', () => {
+  try { localStorage.setItem('bookclub-show', el.show.value); } catch {}
+  render();
+});
+try { el.show.value = localStorage.getItem('bookclub-show') || 'all'; } catch {}
 el.menuDelete.addEventListener('click', () => {
   closeMenu();
   if (menuBook) removeBook(menuBook);

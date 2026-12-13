@@ -18,6 +18,8 @@
   <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></symbol>
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol>
   <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></symbol>
   <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 20V9M7 14l5-5 5 5M5 4h14"/></symbol>
 </svg>
 
@@ -35,6 +37,12 @@
       <svg><use href="#i-search"/></svg>
       <input id="filter" type="search" placeholder="Search title or author" spellcheck="false">
     </label>
+    <select id="show" title="Show">
+      <option value="all">All books</option>
+      <option value="reading">Reading now</option>
+      <option value="finished">Finished</option>
+      <option value="unread">Not started</option>
+    </select>
     <select id="sort" title="Sort">
       <option value="added">Recently added</option>
       <option value="reading">Recently read</option>
@@ -64,6 +72,7 @@
 </aside>
 
 <div class="menu" id="menu" hidden>
+  <button id="menuFinish"><svg><use href="#i-check"/></svg><span>Mark as finished</span></button>
   <a id="menuDownload" href="#" download><svg><use href="#i-download"/></svg>Download EPUB</a>
   <button id="menuDelete" class="danger"><svg><use href="#i-trash"/></svg>Remove from library</button>
 </div>

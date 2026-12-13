@@ -79,6 +79,13 @@ CREATE TABLE IF NOT EXISTS sessions (
     name TEXT NOT NULL,
     expires INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS finished (
+    book_id TEXT NOT NULL,
+    user TEXT NOT NULL,
+    name TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (book_id, user)
+);
 CREATE TABLE IF NOT EXISTS prefs (
     user TEXT PRIMARY KEY,
     settings TEXT NOT NULL,
@@ -301,8 +308,15 @@ class Hub:
             return self.pages.get(book_id)
 
 
-def book_json(row, readers, me):
-    mine = next((r for r in readers if r["user"] == me), None)
+def book_json(row, readers, me, finished=None):
+    finished = finished or {}
+    people = {r["user"]: {"name": r["name"], "progress": r["progress"], "updated": r["updated"],
+                          "me": r["user"] == me, "finished": None} for r in readers}
+    for user, f in finished.items():
+        entry = people.setdefault(user, {"name": f["name"], "progress": None, "updated": f["at"],
+                                         "me": user == me, "finished": None})
+        entry["finished"] = f["at"]
+    mine = people.get(me)
     return {
         "id": row["id"],
         "title": row["title"],
@@ -314,8 +328,8 @@ def book_json(row, readers, me):
         "addedBy": row["added_by"],
         "addedAt": row["added_at"],
         "progress": mine["progress"] if mine else None,
-        "readers": [{"name": r["name"], "progress": r["progress"], "updated": r["updated"], "me": r["user"] == me}
-                    for r in readers],
+        "finishedAt": mine["finished"] if mine else None,
+        "readers": sorted(people.values(), key=lambda r: -(r["updated"] or 0)),
     }
 
 
@@ -464,7 +478,7 @@ class Handler(BaseHTTPRequestHandler):
 
         m = re.match(r"^/read/([0-9a-f]{16})/?$", path)
         if m:
-            return self.reader_page(m.group(1))
+            return self.reader_page(m.group(1), me)
         m = re.match(r"^/files/([0-9a-f]{16})/(.+)$", path)
         if m:
             return self.book_file(m.group(1), m.group(2))
@@ -500,6 +514,9 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/api/books/([0-9a-f]{16})/live$", path)
         if m:
             return self.live_event(m.group(1), me)
+        m = re.match(r"^/api/books/([0-9a-f]{16})/finished$", path)
+        if m:
+            return self.set_finished(m.group(1), me)
         m = re.match(r"^/api/books/([0-9a-f]{16})/export\.epub$", path)
         if m:
             return self.export_epub(m.group(1), me)
@@ -558,8 +575,12 @@ class Handler(BaseHTTPRequestHandler):
         readers = {}
         for r in self.library.db.all("SELECT book_id, user, name, progress, updated FROM states ORDER BY updated DESC"):
             readers.setdefault(r["book_id"], []).append(r)
+        finished = {}
+        for r in self.library.db.all("SELECT book_id, user, name, at FROM finished"):
+            finished.setdefault(r["book_id"], {})[r["user"]] = r
         rows = self.library.db.all("SELECT * FROM books ORDER BY added_at DESC")
-        return self.json({"me": me["name"], "books": [book_json(r, readers.get(r["id"], []), me["user"]) for r in rows]})
+        return self.json({"me": me["name"], "books": [
+            book_json(r, readers.get(r["id"], []), me["user"], finished.get(r["id"])) for r in rows]})
 
     def upload(self, me):
         try:
@@ -593,9 +614,12 @@ class Handler(BaseHTTPRequestHandler):
         except BookError as e:
             return self.error(422, str(e))
         readers = self.library.db.all("SELECT user, name, progress, updated FROM states WHERE book_id = ?", (row["id"],))
-        return self.json({"book": book_json(row, readers, me["user"]), "duplicate": duplicate}, 200 if duplicate else 201)
+        finished = {r["user"]: r for r in self.library.db.all(
+            "SELECT user, name, at FROM finished WHERE book_id = ?", (row["id"],))}
+        return self.json({"book": book_json(row, readers, me["user"], finished), "duplicate": duplicate},
+                         200 if duplicate else 201)
 
-    def reader_page(self, book_id):
+    def reader_page(self, book_id, me):
         if not self.library.row(book_id):
             return self.redirect("/")
         config = {
@@ -605,6 +629,7 @@ class Handler(BaseHTTPRequestHandler):
             "files": f"/files/{book_id}/",
             "home": "/",
             "export": f"/api/books/{book_id}/export.epub",
+            "finished": {"url": f"/api/books/{book_id}/finished", "at": self.finished_at(book_id, me)},
             "club": {
                 "others": f"/api/books/{book_id}/others",
                 "events": f"/api/books/{book_id}/events",
@@ -749,6 +774,26 @@ class Handler(BaseHTTPRequestHandler):
             pass
         finally:
             self.hub.leave(book_id, watcher)
+
+    def finished_at(self, book_id, me):
+        row = self.library.db.one("SELECT at FROM finished WHERE book_id = ? AND user = ?", (book_id, me["user"]))
+        return row["at"] if row else None
+
+    def set_finished(self, book_id, me):
+        if not self.library.row(book_id):
+            return self.error(404, "No such book")
+        body = self.read_json()
+        if not isinstance(body, dict) or not isinstance(body.get("finished"), bool):
+            return self.error(400, "Bad request")
+        if body["finished"]:
+            self.library.db.run(
+                "INSERT INTO finished (book_id, user, name, at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT (book_id, user) DO UPDATE SET name = excluded.name",
+                (book_id, me["user"], me["name"], int(time.time())),
+            )
+        else:
+            self.library.db.run("DELETE FROM finished WHERE book_id = ? AND user = ?", (book_id, me["user"]))
+        self.json({"finishedAt": self.finished_at(book_id, me)})
 
     def export_epub(self, book_id, me):
         row = self.library.row(book_id)

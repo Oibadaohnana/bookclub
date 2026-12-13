@@ -37,7 +37,7 @@ const el = Object.fromEntries([
   'noteDialog', 'noteForm', 'noteQuote', 'noteMeta', 'noteText', 'noteSwatches', 'noteDelete', 'noteCancel',
   'helpDialog', 'toast', 'toastText', 'toastAction',
   'ink', 'drawbar', 'drawBtn', 'inkUndo', 'inkClear', 'inkDone',
-  'exportEpub', 'clubBtn', 'clubBadge', 'clubPop', 'showOthers', 'liveMode', 'people', 'livePill', 'mineFilter',
+  'exportEpub', 'finishedRow', 'finishedBox', 'finishedNote', 'clubBtn', 'clubBadge', 'clubPop', 'showOthers', 'liveMode', 'people', 'livePill', 'mineFilter',
 ].map(id => [id, document.getElementById(id)]));
 
 const book = { info: null, spine: [], titles: [], before: [], total: 1 };
@@ -73,6 +73,7 @@ const CFG = Object.assign({
   files: '/book/',
   home: null,
   export: '/api/export.epub',
+  finished: null,
   club: null,
 }, window.READER_CONFIG || {});
 
@@ -510,6 +511,7 @@ function goToPage(p, { save = true, broadcast = true } = {}) {
     data.progress = Math.round(bookFraction() * 1000) / 1000;
     scheduleSave(1500);
     if (broadcast) broadcastPage();
+    if (R.index === book.spine.length - 1 && R.page === R.pages - 1) offerFinished();
   }
   const sel = getSelection();
   if (sel.rangeCount && !sel.isCollapsed && el.content.contains(sel.anchorNode)) sel.removeAllRanges();
@@ -1577,6 +1579,7 @@ function initClub() {
   if (!club.on) return;
   el.clubBtn.hidden = false;
   el.mineFilter.hidden = false;
+  renderFinished();
   el.showOthers.checked = !!settings().showOthers;
   el.liveMode.checked = !!settings().live;
   connectEvents();
@@ -1738,6 +1741,40 @@ function renderPeople() {
   el.livePill.hidden = !settings().live;
   el.livePill.textContent = club.leader ? `Live · ${club.leader}` : 'Live';
   el.livePill.title = club.leader ? `Last page turn by ${club.leader}` : 'Pages turn together with everyone on Live';
+}
+
+let finishOffered = false;
+
+function renderFinished() {
+  if (!CFG.finished) return;
+  el.finishedRow.hidden = false;
+  el.finishedBox.checked = !!CFG.finished.at;
+  el.finishedNote.textContent = CFG.finished.at
+    ? `Finished on ${new Date(CFG.finished.at * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' })}.`
+    : 'Shows a check mark on your avatar on the shelf.';
+}
+
+async function setFinished(on) {
+  if (!CFG.finished) return;
+  try {
+    const r = await fetch(CFG.finished.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ finished: on }),
+    });
+    if (!r.ok) throw new Error(String(r.status));
+    CFG.finished.at = (await r.json()).finishedAt;
+    toast(CFG.finished.at ? 'Marked as finished 🎉' : 'No longer marked as finished');
+  } catch {
+    toast('Couldn’t save that, try again');
+  }
+  renderFinished();
+}
+
+function offerFinished() {
+  if (!CFG.finished || CFG.finished.at || finishOffered) return;
+  finishOffered = true;
+  setTimeout(() => toast('You reached the end of the book.', 'Mark as finished', () => setFinished(true)), 400);
 }
 
 function setShowOthers(on) {
@@ -2272,6 +2309,7 @@ function bindEvents() {
     if (!el.clubPop.hidden) { closeSettings(); closePanel(); }
   });
   el.showOthers.addEventListener('change', () => { setShowOthers(el.showOthers.checked); el.showOthers.blur(); });
+  el.finishedBox.addEventListener('change', () => { setFinished(el.finishedBox.checked); el.finishedBox.blur(); });
   el.liveMode.addEventListener('change', () => { setLive(el.liveMode.checked); el.liveMode.blur(); });
   el.inkDone.addEventListener('click', () => setDrawMode(false));
   el.inkUndo.addEventListener('click', inkUndo);
